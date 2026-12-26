@@ -1,43 +1,79 @@
 # AI Keyboard
 
-Custom keyboard Android dengan tombol AI ("Rapikan") yang manggil Kiosapi buat
-memperbaiki kalimat yang sedang diketik.
+Keyboard Android bergaya Gboard dengan fitur AI (lewat [Kiosapi](https://api.kiosapi.id) atau
+endpoint lain yang kompatibel dengan OpenAI).
 
-## Cara build (dari HP, via GitHub)
+## Pasang
 
-1. Push folder ini jadi repo baru di GitHub (bisa lewat Termux: `git init`, `git add .`, `git commit`, `git push`).
-2. Di repo GitHub, masuk **Settings > Secrets and variables > Actions > New repository secret**:
-   - Name: `KIOSAPI_KEY`
-   - Value: key Kiosapi lo (`kios_live_xxxx`)
-3. Push ke branch `main` → tab **Actions** otomatis jalan build.
-4. Setelah selesai (~3-5 menit), buka run-nya → download artifact `ai-keyboard-debug.zip`
-   → extract → dapet `app-debug.apk`.
-5. Install APK itu di HP (aktifkan "Install from unknown sources" kalau diminta).
+1. Di GitHub buka tab **Actions** → run **Build APK** terbaru → unduh artifact `ai-keyboard-debug`
+   → extract → install `app-debug.apk` (izinkan "Install from unknown sources").
+   > Kalau muncul "App not installed", uninstall dulu versi lama (lihat *Update tanpa uninstall*).
+2. Buka aplikasi **AI Keyboard** dari daftar aplikasi.
+3. Tekan **1. Aktifkan AI Keyboard**, lalu **2. Pilih sebagai keyboard**.
+4. Isi **API key** di bagian AI, lalu tekan **Tes koneksi AI**.
 
-## Cara aktifin keyboard-nya
+API key sekarang diisi di aplikasi, **tidak lagi ditanam di APK**. Secret `KIOSAPI_KEY` di GitHub
+sudah tidak dipakai dan boleh dihapus. Kalau dulu pernah build dengan secret itu, sebaiknya ganti
+key-nya: APK dari repo publik bisa diunduh orang lain, dan key di dalamnya bisa dibongkar.
 
-1. Settings HP > System > Languages & input > On-screen keyboard > Manage keyboards
-   → aktifkan "AI Keyboard".
-2. Pas lagi ngetik di app manapun, tekan lama ikon keyboard di navigation bar
-   (atau via notification pemilih keyboard) → pilih "AI Keyboard".
+## Fitur
 
-## Fitur saat ini
+**Mengetik**
+- Saran kata Indonesia + Inggris, koreksi salah ketik, prediksi kata berikutnya.
+- Belajar dari ketikanmu (disimpan di HP saja).
+- Singkatan buatan sendiri, mis. `rek=BCA 123456`.
+- Tekan lama tombol untuk angka/simbol (`q`→1, `a`→@, dst.).
+- Geser di spasi untuk pindah kursor, tahan spasi untuk ganti keyboard.
+- Tahan ⌫ untuk hapus terus; lama-lama per kata.
+- Huruf besar otomatis, Caps Lock (tekan ⇧ dua kali), dua spasi jadi titik.
+- Tombol Enter menyesuaikan kolom (cari, kirim, lanjut, selesai).
+- Layout angka untuk kolom nomor/telepon, tombol `@` dan `/` untuk email dan alamat web.
 
-Layout **Gboard-style**: top toolbar (ikon) + suggestion strip (3 slot) + QWERTY rounded + bottom bar.
+**AI** (tombol ✨ dan 💬)
+- Rapikan, Formal, Santai, Sopan, Singkat, Panjangkan, Terjemahkan (ID ↔ EN), Kasih emoji.
+- Satu perintah buatanmu sendiri (⚡).
+- Berlaku untuk teks yang diblok, atau teks sebelum kursor. Bisa **Urungkan**.
+- **Balas pesan**: copy pesan orang → dapat 3 pilihan balasan.
+- **Tanya AI**: obrolan berlanjut, bisa salin atau sisipkan jawabannya.
 
-- **Top toolbar** — A (switch IME), 📋 clip, 🔍 search, ✨ Rapikan, 🎙 voice, 💬 Tanya AI, ⋮ help.
-- **Suggestion strip** — slot 1: tombol **"Rapikan"** (potong teks sebelum kursor, kirim ke Kiosapi, ganti dengan versi ejaan rapi). Slot 2 & 3: placeholder, siap diisi prediksi nanti.
-- **Keyboard** — QWERTY rounded dengan hint angka kecil di pojok atas (Q=1, W=2, dst). Mode `?123`/`ABC` toggle. Halaman simbol: `1234567890`, `!@# ...`, `-_=/.,?`.
-- **Bottom bar** — ?123, emoji 😊, globe 🌐, space (`ID • DE`), period, enter.
-- **📋 Klip panel** (expanded view, dibuka dari toolbar) — histori copy maks 15 item, tap buat paste.
-- **✨ Tanya AI panel** (expanded view, dibuka dari toolbar) — kotak pertanyaan + tombol Tanya/Hapus/Sisip. Bisa ngetik pertanyaan di keyboard, hasilnya muncul di kotak hijau, "Sisip" masukin ke field yang aktif.
+**Lainnya**
+- Ketik pakai suara (🎙).
+- Riwayat klip dengan pin.
+- Emoji per kategori + yang terakhir dipakai.
+- Tema Gelap, Terang, AMOLED, Biru Laut, atau ikuti sistem. Tinggi tombol dan baris angka bisa diatur.
 
-Catatan: panel Klip & Tanya AI dipanggil dari ikon toolbar, bukan tab gede lagi. Tombol ⌨ di header panel buat balik ke keyboard utama.
+## Privasi
 
-## Ide pengembangan lanjut
+- Teks dikirim ke server AI **hanya** saat kamu menekan tombol AI.
+- Di kolom password: AI, suara, saran, belajar kata, dan riwayat klip dimatikan.
+- Di mode incognito (yang memintanya ke keyboard): tidak belajar kata dan tidak menyimpan klip.
+- Klip yang ditandai sensitif oleh aplikasi lain tidak disimpan.
+- Data aplikasi tidak ikut backup cloud.
+- Ketik suara memakai pengenal suara bawaan HP (bisa mengirim audio ke penyedianya).
 
-- Prediksi kata real-time (bukan cuma tombol manual).
-- Tombol "Ubah gaya" (formal/santai/singkat).
-- Suggestion strip beneran (nampilin 3 opsi kata saat ngetik).
-- Histori percakapan "Tanya AI" (multi-turn, bukan cuma 1 pertanyaan).
-- Simpen histori "rapikan" biar bisa undo kalau hasil AI kurang pas.
+## Update tanpa uninstall (opsional)
+
+Tiap build GitHub Actions memakai tanda tangan debug baru, jadi APK baru sering tidak bisa
+menimpa yang lama. Supaya bisa, buat keystore **sekali** (mis. di Termux, `pkg install openjdk-17`):
+
+```sh
+keytool -genkeypair -keystore debug.keystore -storepass android -keypass android \
+  -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Debug"
+base64 -w0 debug.keystore
+```
+
+Simpan hasil `base64` sebagai secret `DEBUG_KEYSTORE_BASE64` di **Settings → Secrets and variables →
+Actions**. Jangan commit file keystore-nya ke repo.
+
+## Struktur kode
+
+```
+app/src/main/java/com/fallz/aikeyboard/
+  AIKeyboardService.kt   alur utama keyboard
+  SettingsActivity.kt    halaman pengaturan
+  core/                  logika murni (teks, saran, layout, prompt AI), ada unit test-nya
+  ui/                    papan tombol, panel, tema
+  ai/  data/  voice/     klien API, penyimpanan, dikte suara
+```
+
+Build lokal: `gradle testDebugUnitTest assembleDebug` (Gradle 8.7, JDK 17).

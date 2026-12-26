@@ -1,1069 +1,1148 @@
 package com.fallz.aikeyboard
 
+import android.Manifest
+import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
-import android.content.SharedPreferences
-import android.graphics.Color
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Typeface
-import android.graphics.drawable.GradientDrawable
 import android.inputmethodservice.InputMethodService
+import android.media.AudioManager
 import android.os.Handler
-import android.text.SpannableString
+import android.os.Looper
+import android.os.SystemClock
+import android.speech.SpeechRecognizer
+import android.text.InputType
+import android.text.SpannableStringBuilder
+import android.text.Spanned
+import android.text.TextUtils
 import android.text.style.ForegroundColorSpan
-import android.text.style.RelativeSizeSpan
+import android.text.style.StyleSpan
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.KeyEvent
 import android.view.View
-import android.view.ViewGroup
-import android.widget.HorizontalScrollView
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputConnection
+import android.view.inputmethod.InputMethodManager
 import android.widget.LinearLayout
-import android.widget.ScrollView
-import android.widget.TextView
-import android.widget.Toast
-import org.json.JSONArray
-import org.json.JSONObject
-import java.net.HttpURLConnection
-import java.net.URL
-import java.nio.charset.StandardCharsets
-import kotlin.concurrent.thread
+import com.fallz.aikeyboard.ai.AiClient
+import com.fallz.aikeyboard.ai.AiResult
+import com.fallz.aikeyboard.core.AiAction
+import com.fallz.aikeyboard.core.AiPrompts
+import com.fallz.aikeyboard.core.ChatMessage
+import com.fallz.aikeyboard.core.ClipHistory
+import com.fallz.aikeyboard.core.EmojiCategory
+import com.fallz.aikeyboard.core.EmojiData
+import com.fallz.aikeyboard.core.FieldKind
+import com.fallz.aikeyboard.core.KeyType
+import com.fallz.aikeyboard.core.Layouts
+import com.fallz.aikeyboard.core.Suggester
+import com.fallz.aikeyboard.core.TextOps
+import com.fallz.aikeyboard.data.ClipStore
+import com.fallz.aikeyboard.data.LearnedWordsStore
+import com.fallz.aikeyboard.data.Prefs
+import com.fallz.aikeyboard.ui.KeyboardView
+import com.fallz.aikeyboard.ui.Panels
+import com.fallz.aikeyboard.ui.ShiftState
+import com.fallz.aikeyboard.ui.Themes
+import com.fallz.aikeyboard.ui.Ui
+import com.fallz.aikeyboard.voice.VoiceInput
+import java.util.concurrent.Executors
 
 /**
- * AI Keyboard - Gboard-style layout
+ * AI Keyboard.
  *
- * Layout (top to bottom):
- *   top toolbar      : ⌨ app  📋 clip  ☰ menu            (icon buttons only, dark)
- *   suggestion strip : Rapikan | (slot 2) | (slot 3)      (3 placeholder slots)
- *   letter row 1     : q w e r t y u i o p                (rounded, dark, number hint)
- *   letter row 2     : a s d f g h j k l
- *   letter row 3     : ⇧ z x c v b n m ⌫
- *   bottom row       : ?123 😊 🌐 ID·DE   . ↵                (Globe, space, period, enter)
- *
- * Klip & Tanya AI dipindah dari "tab gede" jadi "expanded panel" — dibuka dari toolbar,
- * ngeganti body, tombol back balik ke keyboard utama.
+ * Susunan (atas ke bawah): toolbar, strip saran/status, lalu isi (papan huruf atau salah satu
+ * panel: alat AI, saran balasan, Tanya AI, riwayat klip, emoji).
  */
-class AIKeyboardService : InputMethodService() {
+class AIKeyboardService : InputMethodService(), KeyboardView.Listener {
 
-    private enum class Panel { KEYBOARD, CLIPBOARD, AI, EMOJI }
+    private enum class Panel { KEYBOARD, AI_TOOLS, REPLIES, CHAT, CLIPBOARD, EMOJI }
+    private enum class Mode { LETTERS, SYMBOLS, NUMERIC }
 
-    private var currentPanel = Panel.KEYBOARD
-    private var isShift = false
-    private var isSymbolsMode = false // false = abc, true = numbers/symbols
-    private var symbolPage = 0 // 0 = "123", 1 = "=+/", 2 = "abc" shortcut stays in letters
-    private var emojiCategory = 0
-
-    private lateinit var rootView: LinearLayout
-    private lateinit var toolbarView: LinearLayout
-    private lateinit var suggestionStripView: LinearLayout
-    private lateinit var bodyContainer: LinearLayout
-    private lateinit var keyboardContainer: LinearLayout
-
-    private lateinit var statusView: TextView
-    private lateinit var aiQueryText: TextView
-    private lateinit var aiResponseText: TextView
-    private val aiQueryBuilder = StringBuilder()
-
-    private lateinit var prefs: SharedPreferences
-    private lateinit var clipboardManager: ClipboardManager
-    private val clipListener = ClipboardManager.OnPrimaryClipChangedListener {
-        val clip = clipboardManager.primaryClip
-        if (clip != null && clip.itemCount > 0) {
-            val text = clip.getItemAt(0).coerceToText(this)?.toString()
-            if (!text.isNullOrBlank()) addToClipHistory(text)
-        }
-    }
-
-    private val rowsAlpha = listOf(
-        "qwertyuiop",
-        "asdfghjkl",
-        "zxcvbnm"
-    )
-    private val rowsAlphaShift = listOf(
-        "QWERTYUIOP",
-        "ASDFGHJKL",
-        "ZXCVBNM"
+    /** Pesan di strip; menggantikan saran sampai dibereskan. */
+    private class Status(
+        val message: String,
+        val button: String? = null,
+        val busy: Boolean = false,
+        val action: (() -> Unit)? = null
     )
 
-    // Symbol pages. Page 0: 1 2 3 4..., Page 1: = + - _ etc, Page 2: punctuation
-    private val symbolPages = listOf(
-        listOf(
-            "1234567890",
-            "!@#" + "$" + "%^&*()",
-            "`~/\\()\"'<>"  // double-quote escaped as \"; final 8 chars
-        ),
-        listOf(
-            "=+-*/%",
-            "[]{}<>€¥£",
-            ".,;:?!#"
-        ),
-        listOf(
-            "@#$&_",
-            "|~\\\"'=^",
-            "()[]{}"
-        )
-    )
+    private class Undo(val original: String, val replacement: String, val field: String)
 
-    // Emoji categories (simplified — single categories, all unicode ranges per page)
-    private val emojiPages = listOf(
-        // Smileys
-        "😀 😃 😄 😁 😆 😅 😂 🤣 😊 😇 🙂 🙃 😉 😌 😍 🥰 😘 😗 😙 😚 😋 😛 😝 😜 🤪 🤨 🧐 🤓 😎 🥸 🤩 🥳 😏 😒 😞 😔 😟 😕 🙁 ☹️ 😣 😖 😫 😩 🥺 😢 😭 😤 😠 😡 🤬 🤯 😳 🥵 🥶 😱 😨 😰 😥 😓 🤗 🤔 🤭 🤫 🤥 😶 😐 😑 😬 🙄 😯 😦 😧 😮 😲 🥱 😴 🤤 😪 😵 🤐 🥴 🤢 🤮 🤧 😷 🤒 🤕 🤑 🤠 😈 👿 👹 👺 💀 👻 👽 🤖 💩 😺 😸 😹 😻 😼 😽 🙀 😿 😾"
-        // Hearts & symbols
-        ,
-        "❤ 🧡 💛 💚 💙 💜 🤎 🖤 🤍 💔 ❣ 💕 💞 💓 💗 💖 💘 💝 💟 ☮ ✝ ☪ 🕉 ☸ ✡ 🔯 🕎 ☯ ☦ 🛐 ⛎ ♈ ♉ ♊ ♋ ♌ ♍ ♎ ♏ ♐ ♑ ♒ ♓ 🆔 ⚛ 🉑 ☢ ☣ 📵 🚫 ⛔ 💯 💢 ♨ 🈶 🈚 🈸 🈺 🈷 ✴ 🆚 💮 🉐 ㊙ 🏾 ㊗ 🈴 🆎 🆑 🅾 🆘 ❌ 🅰 🅱 🆖 🆗 🆙 🆚 🈁 🆠 🆡 🈂 🔠 🔡 🔢 🔣 🔤 🅿 🈯"
-        // Useful glyphs
-        ,
-        "👍 👎 👌 ✌ 🤞 🤟 🤘 🤙 👈 👉 👆 🖕 👇 ☝ 👋 🤚 🖐 ✋ 🖖 👏 🙌 🤝 🙏 ✍ 💅 🤳 💪 🦾 🦵 🦿 🦶 👂 🦻 👃 🧠 🫀 🫁 🦷 🦴 👀 👁 👅 👄 💋 👶 🧒 👦 👧 🧑 👨 👩 🧓 👴 👵 👮 👷 💂 🕵 👼 🎅 🤶 🧙 🧝 🧛 🧟 🧞 🧜 👻 👹 👺 👽 🤖 💩 💀 ☠"
-    )
+    private lateinit var prefs: Prefs
+    private lateinit var clipStore: ClipStore
+    private lateinit var learnedStore: LearnedWordsStore
+    private lateinit var clipboard: ClipboardManager
+    private lateinit var voice: VoiceInput
+    private val suggester = Suggester()
+    private val main = Handler(Looper.getMainLooper())
+    private val executor = Executors.newCachedThreadPool()
+
+    // ----- View -----
+    private var root: LinearLayout? = null
+    private lateinit var ui: Ui
+    private lateinit var panels: Panels
+    private lateinit var toolbar: LinearLayout
+    private lateinit var strip: LinearLayout
+    private lateinit var body: LinearLayout
+    private var keyboard: KeyboardView? = null
+    private var chatViews: Panels.ChatViews? = null
+
+    // ----- Keadaan keyboard -----
+    private var panel = Panel.KEYBOARD
+    private var mode = Mode.LETTERS
+    private var numericField = false
+    private var symbolPage = 0
+    private var shift = ShiftState.OFF
+    private var lastShiftTap = 0L
+    private var lastSpaceAt = 0L
+    private var autoSpaced = false
+    private var emojiCategory = -1
+    private var emojiReturnsToChat = false
+
+    // ----- Info kolom yang sedang diisi -----
+    private var fieldKey = ""
+    private var fieldKind = FieldKind.TEXT
+    private var isPassword = false
+    private var isIncognito = false
+    private var isPhone = false
+    private var allowSuggestions = true
+    private var allowLearning = true
+
+    // ----- AI -----
+    private var status: Status? = null
+    private var requestId = 0
+    private var onRequestAbort: (() -> Unit)? = null
+    private var undo: Undo? = null
+    private var replies: List<String> = emptyList()
+    private var replySource = ""
+    private val chatHistory = mutableListOf<ChatMessage>()
+    private val chatQuery = StringBuilder()
+
+    private var recentClip: String? = null
+    private var recentClipAt = 0L
+    private var learnedClearedSeen = 0L
+
+    private val clipListener = ClipboardManager.OnPrimaryClipChangedListener { onClipCopied() }
+
+    // =====================================================================
+    // Siklus hidup
+    // =====================================================================
 
     override fun onCreate() {
         super.onCreate()
-        prefs = getSharedPreferences("ai_keyboard_prefs", Context.MODE_PRIVATE)
-        clipboardManager = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        clipboardManager.addPrimaryClipChangedListener(clipListener)
+        prefs = Prefs(this)
+        clipStore = ClipStore(prefs)
+        learnedStore = LearnedWordsStore(this)
+        voice = VoiceInput(this)
+        suggester.load(learnedStore.read())
+        learnedClearedSeen = prefs.learnedClearedAt
+        clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        clipboard.addPrimaryClipChangedListener(clipListener)
     }
 
     override fun onDestroy() {
-        clipboardManager.removePrimaryClipChangedListener(clipListener)
+        clipboard.removePrimaryClipChangedListener(clipListener)
+        voice.cancel()
+        saveLearned()
+        main.removeCallbacksAndMessages(null)
+        executor.shutdownNow()
         super.onDestroy()
     }
 
-    // Build view tree sekali, swap body via visibility
     override fun onCreateInputView(): View {
-        rootView = LinearLayout(this).apply {
+        val view = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.parseColor("#101012"))
-            setPadding(dp(2), dp(2), dp(2), dp(2))
+            clipChildren = false
+            clipToPadding = false
+        }
+        root = view
+        rebuild()
+        return view
+    }
+
+    override fun onEvaluateFullscreenMode(): Boolean = false
+
+    override fun onStartInput(attribute: EditorInfo?, restarting: Boolean) {
+        super.onStartInput(attribute, restarting)
+        readField(attribute)
+    }
+
+    override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
+        super.onStartInputView(info, restarting)
+        readField(info)
+
+        suggester.shortcuts = Suggester.parseShortcuts(prefs.shortcuts)
+        if (prefs.learnedClearedAt != learnedClearedSeen) {
+            learnedClearedSeen = prefs.learnedClearedAt
+            suggester.load("")
         }
 
-        toolbarView = buildToolbar()
-        suggestionStripView = buildSuggestionStrip()
-        bodyContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        numericField = when ((info?.inputType ?: 0) and InputType.TYPE_MASK_CLASS) {
+            InputType.TYPE_CLASS_NUMBER, InputType.TYPE_CLASS_PHONE, InputType.TYPE_CLASS_DATETIME -> true
+            else -> false
+        }
+        if (!restarting) {
+            panel = Panel.KEYBOARD
+            mode = if (numericField) Mode.NUMERIC else Mode.LETTERS
+            symbolPage = 0
+            shift = ShiftState.OFF
+            undo = null
+            if (status?.busy != true) status = null
+        } else if (numericField) {
+            mode = Mode.NUMERIC
+        } else if (mode == Mode.NUMERIC) {
+            mode = Mode.LETTERS
+        }
+        autoSpaced = false
+        lastSpaceAt = 0L
+        rebuild()
+        updateShiftFromEditor()
+    }
 
-        rootView.addView(toolbarView)
-        rootView.addView(suggestionStripView)
-        rootView.addView(bodyContainer)
+    override fun onFinishInputView(finishingInput: Boolean) {
+        keyboard?.cancelAll()
+        if (voice.isListening) {
+            voice.cancel()
+            status = null
+        }
+        saveLearned()
+        super.onFinishInputView(finishingInput)
+    }
 
+    override fun onWindowHidden() {
+        keyboard?.cancelAll()
+        super.onWindowHidden()
+    }
+
+    override fun onFinishInput() {
+        super.onFinishInput()
+        isPassword = false
+        isIncognito = false
+    }
+
+    override fun onUpdateSelection(
+        oldSelStart: Int, oldSelEnd: Int, newSelStart: Int, newSelEnd: Int,
+        candidatesStart: Int, candidatesEnd: Int
+    ) {
+        super.onUpdateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd, candidatesStart, candidatesEnd)
+        if (root == null || !isInputViewShown) return
+        updateShiftFromEditor()
+        refreshStrip()
+    }
+
+    private fun readField(info: EditorInfo?) {
+        val type = info?.inputType ?: InputType.TYPE_NULL
+        val cls = type and InputType.TYPE_MASK_CLASS
+        val variation = type and InputType.TYPE_MASK_VARIATION
+        val isText = cls == InputType.TYPE_CLASS_TEXT
+
+        isPassword = (isText && (variation == InputType.TYPE_TEXT_VARIATION_PASSWORD ||
+            variation == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD ||
+            variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD)) ||
+            (cls == InputType.TYPE_CLASS_NUMBER && variation == InputType.TYPE_NUMBER_VARIATION_PASSWORD)
+        isIncognito = (info?.imeOptions ?: 0) and EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING != 0
+        isPhone = cls == InputType.TYPE_CLASS_PHONE
+        fieldKind = when {
+            isText && (variation == InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS ||
+                variation == InputType.TYPE_TEXT_VARIATION_WEB_EMAIL_ADDRESS) -> FieldKind.EMAIL
+            isText && variation == InputType.TYPE_TEXT_VARIATION_URI -> FieldKind.URL
+            else -> FieldKind.TEXT
+        }
+        fieldKey = "${info?.packageName}/${info?.fieldId}/$type"
+
+        val noSuggestions = type and InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS != 0
+        val plainText = isText && !isPassword && !noSuggestions && fieldKind == FieldKind.TEXT
+        allowSuggestions = plainText && prefs.suggestions
+        allowLearning = plainText && !isIncognito && prefs.learnWords
+    }
+
+    // =====================================================================
+    // Membangun tampilan
+    // =====================================================================
+
+    private val isLandscape: Boolean
+        get() = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+
+    private val rowHeightDp: Int
+        get() = if (isLandscape) minOf(prefs.keyHeight, 42) else prefs.keyHeight
+
+    /** Tinggi area gulir panel, disamakan kira-kira dengan tinggi papan huruf. */
+    private val panelHeight: Int
+        get() = ui.dp(rowHeightDp * 4 - 40)
+
+    private fun rebuild() {
+        val view = root ?: return
+        ui = Ui(this, Themes.resolve(prefs.theme, resources))
+        panels = Panels(ui)
+        keyboard?.cancelAll()
+        view.removeAllViews()
+        view.setBackgroundColor(ui.theme.background)
+        view.setPadding(ui.dp(3), ui.dp(3), ui.dp(3), ui.dp(4))
+
+        toolbar = ui.row()
+        strip = ui.row().apply { setPadding(0, ui.dp(2), 0, ui.dp(2)) }
+        body = ui.column().apply {
+            clipChildren = false
+            clipToPadding = false
+        }
+        view.addView(toolbar, ui.fullWidth(ui.dp(40)))
+        view.addView(strip, ui.fullWidth(ui.dp(42)))
+        view.addView(body, ui.fullWidth())
         renderBody()
-        return rootView
     }
 
-    // ---------- TOOLBAR (top icon row, Gboard style) ----------
-
-    private fun buildToolbar(): LinearLayout {
-        val bar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(6), dp(6), dp(6), dp(6))
-            background = makeDrawable(0xFF1C1C1E.toInt(), 8f)
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
+    private fun renderToolbar() {
+        toolbar.removeAllViews()
+        fun add(icon: String, description: String, active: Boolean = false, onClick: () -> Unit) {
+            val button = ui.button(
+                icon,
+                if (active) ui.theme.accent else ui.theme.surface,
+                if (active) ui.theme.onAccent else ui.theme.text,
+                17, onClick
             )
+            button.contentDescription = description
+            button.ellipsize = null
+            button.setPadding(0, 0, 0, 0)
+            toolbar.addView(button, ui.weighted(36))
         }
-
-        // Huruf "A" gede buat switch input method
-        bar.addView(makeIconKey("A", bg = 0xFF2C2C2E.toInt()) {
-            // back to keyboard view kalau lagi di panel
-            switchPanel(Panel.KEYBOARD)
-            // trigger system input picker
-            val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager
-            imm.showInputMethodPicker()
-        })
-
-        // Clipboard
-        bar.addView(makeIconKey("📋", bg = 0xFF2C2C2E.toInt()) {
-            switchPanel(Panel.CLIPBOARD)
-        })
-
-        // Search/translation placeholder (just decorative)
-        bar.addView(makeIconKey("🔍", bg = 0xFF2C2C2E.toInt()) {
-            Toast.makeText(this, "Pencarian: belum aktif", Toast.LENGTH_SHORT).show()
-        })
-
-        // Rapikan (AI rewrite) - diletakkan di toolbar juga sebagai shortcut
-        bar.addView(makeIconKey("✨", bg = 0xFF3B5BFE.toInt(), tintWhite = true) {
-            onAiRewriteFromToolbar()
-        })
-
-        // Spacer
-        bar.addView(View(this).apply {
-            layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
-        })
-
-        // Mic placeholder
-        bar.addView(makeIconKey("🎙", bg = 0xFF2C2C2E.toInt()) {
-            Toast.makeText(this, "Voice input: belum aktif", Toast.LENGTH_SHORT).show()
-        })
-
-        // Tanya AI
-        bar.addView(makeIconKey("💬", bg = 0xFF2C2C2E.toInt()) {
-            switchPanel(Panel.AI)
-        })
-
-        // Menu dots (pakai sebagai "settings" stub)
-        bar.addView(makeIconKey("⋮", bg = 0xFF2C2C2E.toInt()) {
-            showHelpDialog()
-        })
-
-        return bar
+        add("⚙", "Pengaturan") { openSettings() }
+        add("📋", "Riwayat klip", panel == Panel.CLIPBOARD) { togglePanel(Panel.CLIPBOARD) }
+        add("✨", "Alat AI", panel == Panel.AI_TOOLS || panel == Panel.REPLIES) { togglePanel(Panel.AI_TOOLS) }
+        add("💬", "Tanya AI", panel == Panel.CHAT) { togglePanel(Panel.CHAT) }
+        add("🎙", "Ketik pakai suara", voice.isListening) { toggleVoice() }
+        add("⌨", "Ganti keyboard") { showKeyboardPicker() }
     }
 
-    private fun makeIconKey(
-        label: String,
-        bg: Int,
-        tintWhite: Boolean = false,
-        onClick: () -> Unit
-    ): View {
-        val v = TextView(this).apply {
-            text = label
-            textSize = 16f
-            gravity = Gravity.CENTER
-            setTextColor(if (tintWhite) Color.WHITE else Color.parseColor("#D0D0D3"))
-            background = makeDrawable(bg, 6f)
-            setPadding(dp(12), dp(6), dp(12), dp(6))
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                dp(36),
-            ).apply {
-                marginEnd = dp(4)
-            }
-        }
-        v.setOnClickListener { onClick() }
-        return v
+    private fun togglePanel(target: Panel) = switchPanel(if (panel == target) Panel.KEYBOARD else target)
+
+    private fun switchPanel(target: Panel) {
+        panel = target
+        if (target == Panel.CHAT) mode = Mode.LETTERS
+        else if (target == Panel.KEYBOARD) mode = if (numericField) Mode.NUMERIC else Mode.LETTERS
+        renderBody()
+        updateShiftFromEditor()
     }
-
-    // ---------- SUGGESTION STRIP (3 slots) ----------
-
-    private fun buildSuggestionStrip(): LinearLayout {
-        val strip = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(dp(2), dp(4), dp(2), dp(4))
-        }
-
-        // Slot 1: tombol Rapikan (fitur utama AI)
-        strip.addView(makeSuggestionChip("Rapikan", accent = true) {
-            onRapikanPressed()
-        })
-
-        // Slot 2 & 3: kosong (siap diisi prediksi nanti)
-        strip.addView(makeSuggestionChip("", accent = false) {
-            // placeholder
-        })
-        strip.addView(makeSuggestionChip("", accent = false) {
-            // placeholder
-        })
-
-        // weight trick supaya 3 chip rata memenuhi width
-        for (i in 0 until strip.childCount) {
-            val child = strip.getChildAt(i)
-            (child.layoutParams as? LinearLayout.LayoutParams)?.apply {
-                width = 0
-                height = dp(40)
-                weight = 1f
-                marginEnd = if (i < strip.childCount - 1) dp(4) else 0
-            }
-            child.setPadding(dp(8), dp(4), dp(8), dp(4))
-        }
-        return strip
-    }
-
-    private fun makeSuggestionChip(text: String, accent: Boolean, onClick: () -> Unit): TextView {
-        return TextView(this).apply {
-            this.text = text
-            textSize = 14f
-            gravity = Gravity.CENTER
-            setTextColor(if (text.isEmpty()) Color.TRANSPARENT else Color.WHITE)
-            background = makeDrawable(
-                if (accent) 0xFF3B5BFE.toInt() else 0xFF1C1C1E.toInt(),
-                6f
-            )
-            setOnClickListener { onClick() }
-            layoutParams = LinearLayout.LayoutParams(0, dp(40), 1f).apply {
-                marginEnd = dp(4)
-            }
-        }
-    }
-
-    // ---------- BODY SWAPPER (keyboard vs klip vs ai) ----------
 
     private fun renderBody() {
-        bodyContainer.removeAllViews()
-        when (currentPanel) {
-            Panel.KEYBOARD -> {
-                keyboardContainer = buildKeyboardContainer()
-                bodyContainer.addView(keyboardContainer)
-            }
-            Panel.CLIPBOARD -> {
-                bodyContainer.addView(buildClipboardPanel())
-            }
-            Panel.AI -> {
-                bodyContainer.addView(buildAiPanel())
-            }
-            Panel.EMOJI -> {
-                bodyContainer.addView(buildEmojiPanel())
-            }
-        }
-    }
+        keyboard?.cancelAll()
+        keyboard = null
+        chatViews = null
+        body.removeAllViews()
+        renderToolbar()
 
-    private fun switchPanel(panel: Panel) {
-        currentPanel = panel
-        renderBody()
-    }
-
-    // ---------- KEYBOARD CONTAINER ----------
-
-    private fun buildKeyboardContainer(): LinearLayout {
-        val container = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-
-        statusView = TextView(this).apply {
-            text = ""
-            textSize = 11f
-            gravity = Gravity.CENTER
-            setTextColor(Color.parseColor("#9A9A9F"))
-            setPadding(dp(4), dp(2), dp(4), dp(2))
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            )
-        }
-        container.addView(statusView)
-
-        val rows = when {
-            isSymbolsMode -> symbolPages[symbolPage]
-            isShift -> rowsAlphaShift
-            else -> rowsAlpha
-        }
-        if (isSymbolsMode) {
-            // Symbols: same structure as ABC mode (row1, row2 full-width, row3 with action keys)
-            container.addView(buildLetterRow(rows[0]))
-            container.addView(buildLetterRow(rows[1]))
-
-            val row3 = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                setPadding(dp(1), dp(1), dp(1), dp(1))
-            }
-            // Left action: cycle symbol pages OR switch back to ABC
-            val shiftLabel = when (symbolPage) {
-                0 -> "=+/"
-                1 -> "ABC"
-                else -> "?123"
-            }
-            val isLastPage = symbolPage == symbolPages.size - 1
-            row3.addView(makeRow3ActionKey(shiftLabel, weight = 1.0f) {
-                if (isLastPage) {
-                    // Back to letters
-                    isSymbolsMode = false
-                    symbolPage = 0
-                } else {
-                    symbolPage++
-                }
-                renderBody()
-            })
-            row3.addView(buildLetterRow(rows[2]))
-            row3.addView(makeRow3ActionKey("⌫", weight = 1.0f) {
-                handleBackspace()
-            })
-            container.addView(row3)
-            container.addView(buildBottomRow())
-        } else {
-            // ABC mode: row1 full-bleed, row3 with shift+backspace on sides
-            container.addView(buildLetterRow(rows[0]))
-            container.addView(buildLetterRow(rows[1]))
-
-            val row3 = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                setPadding(dp(1), dp(1), dp(1), dp(1))
-            }
-            row3.addView(makeRow3ActionKey(if (isShift) "⇪" else "⇧", weight = 1.0f) {
-                isShift = !isShift
-                renderBody()
-            })
-            row3.addView(buildLetterRow(rows[2]))
-            row3.addView(makeRow3ActionKey("⌫", weight = 1.0f) {
-                handleBackspace()
-            })
-            container.addView(row3)
-            container.addView(buildBottomRow())
-        }
-        return container
-    }
-
-    private fun buildLetterRow(letters: String): LinearLayout {
-        val rowLayout = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(dp(1), dp(1), dp(1), dp(1))
-        }
-
-        for (c in letters) {
-            val displayChar = c.toString()
-            val isLetterMode = !isSymbolsMode
-            val hint = if (isLetterMode) when (c.lowercaseChar()) {
-                'q' -> '1'; 'w' -> '2'; 'e' -> '3'; 'r' -> '4'; 't' -> '5'
-                'y' -> '6'; 'u' -> '7'; 'i' -> '8'; 'o' -> '9'; 'p' -> '0'
-                else -> null
-            } else null
-
-            val charToType = if (isShift && isLetterMode) displayChar.uppercase() else displayChar.lowercase()
-
-            // Single TextView per key; hint shown top-left via SpannableString
-            val keyView = TextView(this).apply {
-                background = makeDrawable(0xFF2C2C2E.toInt(), 8f)
-                setTextColor(Color.WHITE)
-                gravity = Gravity.CENTER
-                includeFontPadding = false
-                layoutParams = LinearLayout.LayoutParams(0, dp(60), 1f).apply {
-                    marginEnd = dp(3)
-                }
-                setPadding(0, dp(4), 0, dp(4))
-                if (hint != null) {
-                    // Build multi-styled text: small hint on first line, big char second
-                    val ss = SpannableString("${hint}\n${charToType}")
-                    ss.setSpan(
-                        RelativeSizeSpan(0.45f),
-                        0, 1,
-                        android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
-                    )
-                    ss.setSpan(
-                        ForegroundColorSpan(Color.parseColor("#7A7A80")),
-                        0, 1,
-                        android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
-                    )
-                    ss.setSpan(
-                        RelativeSizeSpan(1.8f),
-                        2, 3,
-                        android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
-                    )
-                    text = ss
-                    gravity = Gravity.CENTER
-                } else {
-                    text = charToType
-                    textSize = 24f
-                }
-                setOnClickListener { typeChar(charToType) }
-            }
-            rowLayout.addView(keyView)
-        }
-        return rowLayout
-    }
-
-    private fun buildBottomRow(): LinearLayout {
-        val bottomRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(dp(1), dp(1), dp(1), dp(1))
-        }
-
-        // ?123 / ABC toggle
-        bottomRow.addView(makeSpecialKey(
-            label = if (isSymbolsMode) "ABC" else "?123",
-            weight = 1.4f
-        ) {
-            isSymbolsMode = !isSymbolsMode
-            renderBody()
-        })
-
-        // emoji panel
-        bottomRow.addView(makeSpecialKey(label = "😊", weight = 1.0f) {
-            switchPanel(Panel.EMOJI)
-        })
-
-        // globe (switch input method)
-        bottomRow.addView(makeSpecialKey(label = "🌐", weight = 1.0f) {
-            val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager
-            imm.showInputMethodPicker()
-        })
-
-        // space dengan label bahasa (kayak Gboard ID·DE)
-        bottomRow.addView(makeSpecialKey(label = "ID • DE", weight = 4.5f, bigSpace = true) {
-            typeChar(" ")
-        })
-
-        // period
-        bottomRow.addView(makeSpecialKey(label = ".", weight = 1.0f) {
-            typeChar(".")
-        })
-
-        // enter
-        bottomRow.addView(makeSpecialKey(label = "↵", weight = 1.4f, accent = true) {
-            handleEnter()
-        })
-
-        return bottomRow
-    }
-
-    private fun makeSpecialKey(
-        label: String,
-        weight: Float,
-        bigSpace: Boolean = false,
-        accent: Boolean = false,
-        onClick: () -> Unit
-    ): TextView {
-        val bgColor = if (accent) 0xFF3B5BFE.toInt() else 0xFF1F1F22.toInt()
-        return TextView(this).apply {
-            text = label
-            textSize = if (bigSpace) 14f else 18f
-            gravity = Gravity.CENTER
-            setTextColor(Color.WHITE)
-            background = makeDrawable(bgColor, 6f)
-            layoutParams = LinearLayout.LayoutParams(0, dp(60), weight).apply {
-                marginEnd = dp(3)
-            }
-            setPadding(dp(0), dp(0), dp(0), dp(0))
-            setOnClickListener { onClick() }
-        }
-    }
-
-    // Reused Gboard-style QWERTY action key (shift & backspace di row 3)
-    private fun makeRow3ActionKey(label: String, weight: Float, onClick: () -> Unit): TextView {
-        return TextView(this).apply {
-            text = label
-            textSize = 18f
-            gravity = Gravity.CENTER
-            setTextColor(Color.WHITE)
-            background = makeDrawable(0xFF1F1F22.toInt(), 6f)
-            layoutParams = LinearLayout.LayoutParams(0, dp(60), weight).apply {
-                marginEnd = dp(3)
-            }
-            setOnClickListener { onClick() }
-        }
-    }
-
-    @Suppress("unused")
-    private fun makeRow3Spacer(weight: Float): View {
-        return View(this).apply {
-            layoutParams = LinearLayout.LayoutParams(0, dp(56), weight).apply {
-                marginEnd = dp(3)
-            }
-        }
-    }
-
-    // ---------- KLIP (clipboard) panel ----------
-
-    private fun buildClipboardPanel(): LinearLayout {
-        val panel = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = makeDrawable(0xFF18181A.toInt(), 8f)
-            setPadding(dp(8), dp(8), dp(8), dp(8))
-        }
-
-        val header = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        val title = TextView(this).apply {
-            text = "📋 Riwayat Klip"
-            textSize = 14f
-            setTextColor(Color.WHITE)
-            setTypeface(typeface, Typeface.BOLD)
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        header.addView(title)
-        val clearBtn = makeIconKey("Hapus", bg = 0xFF3A3A3D.toInt()) {
-            saveClipHistory(mutableListOf())
-            renderBody()
-        }
-        header.addView(clearBtn)
-        // back to keyboard
-        header.addView(makeIconKey("⌨", bg = 0xFF3A3A3D.toInt()) {
-            switchPanel(Panel.KEYBOARD)
-        })
-        panel.addView(header)
-
-        val history = loadClipHistory()
-        val scroll = HorizontalScrollView(this).apply {
-            isHorizontalScrollBarEnabled = false
-        }
-        val itemsRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(dp(0), dp(8), dp(0), dp(8))
-        }
-
-        if (history.isEmpty()) {
-            val empty = TextView(this).apply {
-                text = "Belum ada yang di-copy"
-                textSize = 13f
-                setTextColor(Color.parseColor("#7A7A80"))
-                setPadding(dp(8), dp(16), dp(8), dp(16))
-            }
-            itemsRow.addView(empty)
-        } else {
-            for (item in history) {
-                val chip = TextView(this).apply {
-                    text = if (item.length > 24) item.take(24) + "…" else item
-                    textSize = 13f
-                    setTextColor(Color.WHITE)
-                    background = makeDrawable(0xFF2C2C2E.toInt(), 6f)
-                    setPadding(dp(10), dp(6), dp(10), dp(6))
-                    setOnClickListener {
-                        currentInputConnection?.commitText(item, 1)
-                    }
-                }
-                val lp = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT
+        when (panel) {
+            Panel.KEYBOARD -> attachKeyboard(body, rowHeightDp)
+            Panel.AI_TOOLS -> body.addView(
+                panels.aiTools(
+                    height = panelHeight,
+                    hasKey = prefs.apiKey.isNotBlank(),
+                    hasCustom = prefs.customInstruction.isNotBlank(),
+                    onAction = { runTransform(it.instruction, "${it.label}…") },
+                    onReply = { runReplies() },
+                    onCustom = { runTransform(prefs.customInstruction, "Menjalankan perintahmu…") },
+                    onSettings = { openSettings() },
+                    onClose = { switchPanel(Panel.KEYBOARD) }
                 )
-                lp.marginEnd = dp(6)
-                chip.layoutParams = lp
-                itemsRow.addView(chip)
-            }
-        }
-        scroll.addView(itemsRow)
-        panel.addView(scroll, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            ViewGroup.LayoutParams.WRAP_CONTENT
-        ))
-
-        // info di bawah
-        val info = TextView(this).apply {
-            text = "Tap chip buat paste ke field yang aktif. Riwayat maks 15 item."
-            textSize = 11f
-            setTextColor(Color.parseColor("#7A7A80"))
-            setPadding(dp(4), dp(8), dp(4), dp(0))
-        }
-        panel.addView(info)
-        return panel
-    }
-
-    // ---------- EMOJI panel ----------
-
-    private val emojiSet = listOf(
-        "😀","😁","😂","🤣","😊","😍","😘","😜","🤔","😎",
-        "😢","😭","😡","🥺","😴","🥳","😱","🤯","🙄","😏",
-        "👍","👎","👌","✌️","🤞","👏","🙏","💪","🤝","👋",
-        "❤","🔥","✨","🎉","💯","⭐","☀","🌙","💀","🤡",
-        "🐱","🐶","🍕","🍔","☕","🎮","⚽","🚗","💰","📱",
-        // Faces
-        "😀","😃","😄","😁","😆","😅","😂","🤣","😊","😇",
-        "🙂","🙃","😉","😌","😍","🥰","😘","😗","😙","😚",
-        "😋","😛","😝","😜","🤪","🤨","🧐","🤓","😎","🥸",
-        "🤩","🥳","😏","😒","😞","😔","😟","😕","🙁","☹",
-        "😣","😖","😫","😩","🥺","😢","😭","😤","😠","😡",
-        "🤬","🤯","😳","🥵","🥶","😱","😨","😰","😥","😓",
-        // Hands & people
-        "👍","👎","👌","✌","🤞","🤟","🤘","🤙","👈","👉",
-        "👆","🖕","👇","☝","👋","🤚","🖐","✋","🖖","👏",
-        "🙌","🤝","🙏","✍","💅","🤳","💪","🦾","🦵","🦿",
-        "🦶","👂","🦻","👃","🧠","👀","👁","👅","👄","💋",
-        "👶","🧒","👦","👧","🧑","👨","👩","🧓","👴","👵",
-        // Hearts & symbols
-        "❤","🧡","💛","💚","💙","💜","🤎","🖤","🤍","💔",
-        "❣","💕","💞","💓","💗","💖","💘","💝","💟","♥",
-        // Food
-        "🍕","🍔","🍟","🌭","🥪","🌮","🌯","🥙","🧆","🥚",
-        "🍳","🥘","🍲","🥣","🥗","🍝","🍜","🍣","🍱","🥟",
-        "🍤","🍙","🍚","🍘","🍥","🥠","🥮","🍢","🍡","🍧",
-        // Animals
-        "🐶","🐱","🐭","🐹","🐰","🦊","🐻","🐼","🐨","🐯",
-        "🦁","🐮","🐷","🐽","🐸","🐵","🙈","🙉","🙊","🐒",
-        // Activities & travel
-        "⚽","🏀","🏈","⚾","🥎","🎾","🏐","🏉","🥏","🎱",
-        "🚗","🚕","🚙","🚌","🚎","🏎","🚓","🚑","🚒","🚐",
-        "✈","🚀","🛸","🚁","🛶","⛵","🚤","🛥","🛳","⛴"
-    )
-
-    private fun buildEmojiPanel(): LinearLayout {
-        val panel = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = makeDrawable(0xFF18181A.toInt(), 8f)
-            setPadding(dp(8), dp(8), dp(8), dp(8))
-        }
-
-        val header = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        val title = TextView(this).apply {
-            text = "😊 Emoji"
-            textSize = 14f
-            setTextColor(Color.WHITE)
-            setTypeface(typeface, Typeface.BOLD)
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        header.addView(title)
-        header.addView(makeIconKey("⌫", bg = 0xFF3A3A3D.toInt()) {
-            handleBackspace()
-        })
-        header.addView(makeIconKey("⌨", bg = 0xFF3A3A3D.toInt()) {
-            switchPanel(Panel.KEYBOARD)
-        })
-        panel.addView(header)
-
-        // Category tabs
-        val tabs = listOf("Smiley", "Hands", "Heart", "Food", "Animal", "Travel")
-        val tabRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(0, dp(4), 0, dp(4))
-        }
-        tabs.forEachIndexed { idx, label ->
-            val chip = TextView(this).apply {
-                text = label
-                textSize = 11f
-                gravity = Gravity.CENTER
-                setTextColor(Color.WHITE)
-                setPadding(dp(8), dp(4), dp(8), dp(4))
-                background = makeDrawable(
-                    if (idx == emojiCategory) 0xFF3B5BFE.toInt() else 0xFF2C2C2E.toInt(),
-                    6f
+            )
+            Panel.REPLIES -> body.addView(
+                panels.replies(
+                    height = panelHeight,
+                    source = replySource,
+                    replies = replies,
+                    onPick = { reply ->
+                        currentInputConnection?.commitText(reply, 1)
+                        switchPanel(Panel.KEYBOARD)
+                    },
+                    onAgain = { runReplies() },
+                    onClose = { switchPanel(Panel.KEYBOARD) }
                 )
-                layoutParams = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT,
-                    dp(28)
-                ).apply { marginEnd = dp(4) }
-                setOnClickListener {
-                    emojiCategory = idx
-                    renderBody()
-                }
-            }
-            tabRow.addView(chip)
-        }
-        panel.addView(tabRow)
-
-        val scroll = ScrollView(this).apply {
-            isVerticalScrollBarEnabled = false
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                dp(180)
             )
-        }
-        val grid = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-
-        // Pick emoji subset per category, drawn from emojiSet
-        val categorySize = 100
-        val startIdx = emojiCategory * categorySize
-        val endIdx = minOf(startIdx + categorySize, emojiSet.size)
-        val subset = if (startIdx < emojiSet.size) {
-            emojiSet.subList(startIdx, endIdx)
-        } else emptyList()
-
-        val perRow = 8
-        var i = 0
-        while (i < subset.size) {
-            val rowChunk = subset.subList(i, minOf(i + perRow, subset.size))
-            val row = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                setPadding(0, dp(2), 0, dp(2))
-            }
-            for (emoji in rowChunk) {
-                val cell = TextView(this).apply {
-                    text = emoji
-                    textSize = 22f
-                    gravity = Gravity.CENTER
-                    layoutParams = LinearLayout.LayoutParams(0, dp(44), 1f).apply {
-                        marginEnd = dp(2)
-                    }
-                    setPadding(0, dp(4), 0, dp(4))
-                    setOnClickListener { typeChar(emoji) }
-                }
-                row.addView(cell)
-            }
-            grid.addView(row)
-            i += perRow
-        }
-        if (subset.isEmpty()) {
-            val empty = TextView(this).apply {
-                text = "(kategori habis)"
-                textSize = 12f
-                setTextColor(Color.parseColor("#7A7A80"))
-                gravity = Gravity.CENTER
-                setPadding(0, dp(20), 0, dp(20))
-            }
-            grid.addView(empty)
-        }
-        scroll.addView(grid)
-        panel.addView(scroll)
-        return panel
-    }
-
-    private fun loadClipHistory(): MutableList<String> {
-        val raw = prefs.getString("clip_history", "[]") ?: "[]"
-        val arr = JSONArray(raw)
-        val list = mutableListOf<String>()
-        for (i in 0 until arr.length()) list.add(arr.getString(i))
-        return list
-    }
-
-    private fun saveClipHistory(list: MutableList<String>) {
-        val arr = JSONArray()
-        for (item in list) arr.put(item)
-        prefs.edit().putString("clip_history", arr.toString()).apply()
-    }
-
-    private fun addToClipHistory(text: String) {
-        val list = loadClipHistory()
-        list.remove(text)
-        list.add(0, text)
-        while (list.size > 15) list.removeAt(list.size - 1)
-        saveClipHistory(list)
-        if (currentPanel == Panel.CLIPBOARD) renderBody()
-    }
-
-    // ---------- TANYA AI panel ----------
-
-    private fun buildAiPanel(): LinearLayout {
-        val panel = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = makeDrawable(0xFF18181A.toInt(), 8f)
-            setPadding(dp(8), dp(8), dp(8), dp(8))
-        }
-
-        val header = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        val title = TextView(this).apply {
-            text = "✨ Tanya AI"
-            textSize = 14f
-            setTextColor(Color.WHITE)
-            setTypeface(typeface, Typeface.BOLD)
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        header.addView(title)
-        header.addView(makeIconKey("⌨", bg = 0xFF3A3A3D.toInt()) {
-            switchPanel(Panel.KEYBOARD)
-        })
-        panel.addView(header)
-
-        val queryLabel = TextView(this).apply {
-            text = "Pertanyaan:"
-            textSize = 11f
-            setTextColor(Color.parseColor("#9A9A9F"))
-            setPadding(dp(0), dp(6), dp(0), dp(2))
-        }
-        panel.addView(queryLabel)
-
-        aiQueryText = TextView(this).apply {
-            text = if (aiQueryBuilder.isEmpty()) "(ketik pake tombol di bawah)" else aiQueryBuilder.toString()
-            textSize = 14f
-            setTextColor(if (aiQueryBuilder.isEmpty()) Color.parseColor("#6E6E73") else Color.WHITE)
-            setPadding(dp(8), dp(8), dp(8), dp(8))
-            background = makeDrawable(0xFF2C2C2E.toInt(), 6f)
-        }
-        panel.addView(aiQueryText, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            ViewGroup.LayoutParams.WRAP_CONTENT
-        ))
-
-        val actionRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(dp(0), dp(6), dp(0), dp(6))
-        }
-        actionRow.addView(makeIconKey("Tanya", bg = 0xFF3B5BFE.toInt(), tintWhite = true) {
-            onAskAiPressed()
-        }, LinearLayout.LayoutParams(0, dp(36), 1f))
-        actionRow.addView(makeIconKey("Hapus", bg = 0xFF3A3A3D.toInt()) {
-            aiQueryBuilder.clear()
-            aiQueryText.text = "(ketik pake tombol di bawah)"
-            aiQueryText.setTextColor(Color.parseColor("#6E6E73"))
-            aiResponseText.text = ""
-        }, LinearLayout.LayoutParams(0, dp(36), 1f))
-        actionRow.addView(makeIconKey("Sisip", bg = 0xFF3A3A3D.toInt()) {
-            val reply = aiResponseText.text?.toString().orEmpty()
-            if (reply.isNotBlank() && reply != "⏳ Mikir...") {
-                currentInputConnection?.commitText(reply, 1)
-            }
-        }, LinearLayout.LayoutParams(0, dp(36), 1f))
-        panel.addView(actionRow)
-
-        // Compact response area (smaller to give room for keyboard)
-        val responseScroll = ScrollView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                dp(120)
+            Panel.CHAT -> renderChat()
+            Panel.CLIPBOARD -> body.addView(
+                panels.clipboard(
+                    height = panelHeight,
+                    enabled = prefs.clipboardHistory,
+                    clips = if (prefs.clipboardHistory) clipStore.load() else emptyList(),
+                    onPaste = { currentInputConnection?.commitText(it, 1) },
+                    onPin = { text -> clipStore.update { ClipHistory.togglePin(it, text) }; renderBody() },
+                    onDelete = { text -> clipStore.update { ClipHistory.remove(it, text) }; renderBody() },
+                    onClear = { clipStore.update { ClipHistory.clearUnpinned(it) }; renderBody() },
+                    onClose = { switchPanel(Panel.KEYBOARD) }
+                )
             )
-            background = makeDrawable(0xFF1F1F22.toInt(), 6f)
+            Panel.EMOJI -> renderEmoji()
         }
-        aiResponseText = TextView(this).apply {
-            text = ""
-            textSize = 14f
-            setTextColor(Color.parseColor("#CCFFCC"))
-            setPadding(dp(10), dp(10), dp(10), dp(10))
-        }
-        responseScroll.addView(aiResponseText)
-        panel.addView(responseScroll)
-
-        // Re-add full keyboard so user can keep typing the question
-        // (same buildKeyboardContainer that the main view uses)
-        // For AI panel we render keyboard without status text
-        val kbd = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        val rows = when {
-            isSymbolsMode -> symbolPages[symbolPage]
-            isShift -> rowsAlphaShift
-            else -> rowsAlpha
-        }
-        if (isSymbolsMode) {
-            kbd.addView(buildLetterRow(rows[0]))
-            kbd.addView(buildLetterRow(rows[1]))
-            val row3 = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                setPadding(dp(1), dp(1), dp(1), dp(1))
-            }
-            val shiftLabel = when (symbolPage) {
-                0 -> "=+/"; 1 -> "ABC"; else -> "?123"
-            }
-            val isLastPage = symbolPage == symbolPages.size - 1
-            row3.addView(makeRow3ActionKey(shiftLabel, weight = 1.0f) {
-                if (isLastPage) { isSymbolsMode = false; symbolPage = 0 } else symbolPage++
-                renderBody()
-            })
-            row3.addView(buildLetterRow(rows[2]))
-            row3.addView(makeRow3ActionKey("⌫", weight = 1.0f) { handleBackspace() })
-            kbd.addView(row3)
-        } else {
-            kbd.addView(buildLetterRow(rows[0]))
-            kbd.addView(buildLetterRow(rows[1]))
-            val row3 = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                setPadding(dp(1), dp(1), dp(1), dp(1))
-            }
-            row3.addView(makeRow3ActionKey(if (isShift) "⇪" else "⇧", weight = 1.0f) {
-                isShift = !isShift
-                renderBody()
-            })
-            row3.addView(buildLetterRow(rows[2]))
-            row3.addView(makeRow3ActionKey("⌫", weight = 1.0f) { handleBackspace() })
-            kbd.addView(row3)
-        }
-        kbd.addView(buildBottomRow())
-        panel.addView(kbd)
-
-        return panel
+        refreshStrip()
     }
 
-    private fun onAskAiPressed() {
-        val question = aiQueryBuilder.toString().trim()
-        if (question.isBlank()) {
-            Toast.makeText(this, "Ketik pertanyaan dulu", Toast.LENGTH_SHORT).show()
+    private fun attachKeyboard(parent: LinearLayout, heightDp: Int) {
+        val view = KeyboardView(
+            ui,
+            KeyboardView.Options(
+                rowHeight = ui.dp(heightDp),
+                // Pratinjau huruf dimatikan di kolom password supaya tidak mudah diintip.
+                preview = prefs.keyPreview && !isPassword,
+                haptic = prefs.haptic,
+                enterLabel = enterLabel()
+            ),
+            this
+        )
+        keyboard = view
+        parent.addView(view, ui.fullWidth())
+        applyKeys()
+    }
+
+    private fun applyKeys() {
+        val view = keyboard ?: return
+        val field = if (panel == Panel.CHAT) FieldKind.TEXT else fieldKind
+        view.setRows(
+            when (mode) {
+                // Di Tanya AI baris angka disembunyikan supaya keyboard tidak terlalu tinggi.
+                Mode.LETTERS -> Layouts.letters(prefs.numberRow && panel != Panel.CHAT, field)
+                Mode.SYMBOLS -> Layouts.symbols(symbolPage, field)
+                Mode.NUMERIC -> Layouts.numeric(isPhone)
+            }
+        )
+        view.setShift(shift)
+    }
+
+    private fun enterLabel(): String {
+        if (panel == Panel.CHAT) return "➤"
+        val options = currentInputEditorInfo?.imeOptions ?: 0
+        if (options and EditorInfo.IME_FLAG_NO_ENTER_ACTION != 0) return "↵"
+        return when (options and EditorInfo.IME_MASK_ACTION) {
+            EditorInfo.IME_ACTION_SEARCH -> "🔍"
+            EditorInfo.IME_ACTION_SEND -> "➤"
+            EditorInfo.IME_ACTION_GO, EditorInfo.IME_ACTION_NEXT -> "→"
+            EditorInfo.IME_ACTION_DONE -> "✓"
+            else -> "↵"
+        }
+    }
+
+    // =====================================================================
+    // Strip saran / status
+    // =====================================================================
+
+    private fun refreshStrip() {
+        if (root == null) return
+        strip.removeAllViews()
+        val current = status
+        if (current != null) {
+            showStatus(current)
             return
         }
-        aiResponseText.text = "⏳ Mikir..."
-        thread {
-            val result = callKiosapiRaw(question)
-            Handler(mainLooper).post {
-                aiResponseText.text = result ?: "⚠️ Gagal konek AI"
-            }
+        if (panel != Panel.KEYBOARD) {
+            strip.visibility = View.GONE
+            return
         }
-    }
+        strip.visibility = View.VISIBLE
 
-    // ---------- TYPING HELPERS ----------
-
-    private fun typeChar(text: String) {
-        if (currentPanel == Panel.AI) {
-            aiQueryBuilder.append(text)
-            if (::aiQueryText.isInitialized) {
-                aiQueryText.text = aiQueryBuilder.toString()
-                aiQueryText.setTextColor(Color.WHITE)
-            }
-        } else {
-            currentInputConnection?.commitText(text, 1)
+        if (undo != null) {
+            chip("↶ Urungkan", accent = true) { undoReplace() }
+            chip("✨ Rapikan") { runTransform(AiAction.FIX.instruction, "Merapikan…") }
+            chip("✓ Oke") { undo = null; refreshStrip() }
+            return
         }
-    }
+        if (isPassword) {
+            strip.addView(ui.label("🔒 Kolom password: AI, saran, dan riwayat dimatikan", 12, ui.theme.textDim).apply {
+                gravity = Gravity.CENTER
+            }, ui.weighted(38))
+            return
+        }
 
-    private fun handleBackspace() {
-        if (currentPanel == Panel.AI) {
-            if (aiQueryBuilder.isNotEmpty()) {
-                aiQueryBuilder.deleteCharAt(aiQueryBuilder.length - 1)
-                if (::aiQueryText.isInitialized) {
-                    aiQueryText.text = if (aiQueryBuilder.isEmpty()) "(ketik pake tombol di bawah)" else aiQueryBuilder.toString()
-                    aiQueryText.setTextColor(
-                        if (aiQueryBuilder.isEmpty()) Color.parseColor("#6E6E73") else Color.WHITE
-                    )
+        val before = currentInputConnection?.getTextBeforeCursor(CONTEXT_CHARS, 0) ?: ""
+        val word = TextOps.currentWord(before)
+        val suggestions =
+            if (allowSuggestions) suggester.suggest(word, TextOps.previousWord(before)) else emptyList()
+
+        val spark = ui.button("✨", ui.theme.accent, ui.theme.onAccent, 17) {
+            runTransform(AiAction.FIX.instruction, "Merapikan…")
+        }
+        spark.contentDescription = "Rapikan teks"
+        strip.addView(spark, ui.wrap(38))
+
+        val clip = recentClip?.takeIf { SystemClock.elapsedRealtime() - recentClipAt < PASTE_OFFER_MS }
+        when {
+            allowSuggestions && word.isNotEmpty() -> {
+                chip(word) { applySuggestion(word, literal = true) }
+                suggestions.forEach { s -> chip(s) { applySuggestion(s, literal = false) } }
+                repeat(2 - suggestions.size) { chip("") {} }
+            }
+            clip != null -> {
+                chip("📋 ${clip.replace('\n', ' ').take(40)}") {
+                    currentInputConnection?.commitText(clip, 1)
+                    recentClip = null
+                    refreshStrip()
                 }
+                chip("✕", weight = 0.2f) { recentClip = null; refreshStrip() }
             }
+            suggestions.isNotEmpty() -> suggestions.forEach { s -> chip(s) { applySuggestion(s, literal = false) } }
+            else -> listOf(AiAction.FORMAL, AiAction.CASUAL, AiAction.TO_EN).forEach { action ->
+                chip("${action.icon} ${action.label}") { runTransform(action.instruction, "${action.label}…") }
+            }
+        }
+    }
+
+    private fun chip(text: String, accent: Boolean = false, weight: Float = 1f, onClick: () -> Unit) {
+        val view = ui.button(
+            text,
+            if (accent) ui.theme.accent else ui.theme.surface,
+            if (accent) ui.theme.onAccent else ui.theme.text,
+            14, onClick
+        )
+        view.setPadding(ui.dp(4), 0, ui.dp(4), 0)
+        strip.addView(view, ui.weighted(38, weight))
+    }
+
+    private fun showStatus(current: Status) {
+        strip.visibility = View.VISIBLE
+        val label = ui.label(current.message, 13).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(ui.dp(10), 0, ui.dp(10), 0)
+            background = ui.rounded(ui.theme.surface)
+        }
+        strip.addView(label, ui.weighted(38))
+        if (current.button != null) {
+            strip.addView(
+                ui.button(current.button, ui.theme.accent, ui.theme.onAccent, 13) { current.action?.invoke() },
+                ui.wrap(38)
+            )
+        }
+        if (!current.busy) label.setOnClickListener { status = null; refreshStrip() }
+    }
+
+    /** Pesan singkat yang bisa ditutup; dengan [button] kalau ada tindak lanjut. */
+    private fun showNotice(message: String, button: String? = null, action: (() -> Unit)? = null) {
+        val notice = if (button == null) Status(message) else Status(message, button) {
+            status = null
+            action?.invoke()
+            refreshStrip()
+        }
+        status = notice
+        refreshStrip()
+        if (button == null) {
+            main.postDelayed({
+                if (status === notice) {
+                    status = null
+                    refreshStrip()
+                }
+            }, NOTICE_MS)
+        }
+    }
+
+    private fun applySuggestion(suggestion: String, literal: Boolean) {
+        val ic = currentInputConnection ?: return
+        val before = ic.getTextBeforeCursor(CONTEXT_CHARS, 0) ?: ""
+        val word = TextOps.currentWord(before)
+        val previous = TextOps.previousWord(before)
+        ic.beginBatchEdit()
+        if (word.isNotEmpty()) ic.deleteSurroundingText(word.length, 0)
+        ic.commitText("$suggestion ", 1)
+        ic.endBatchEdit()
+        if (allowLearning) {
+            suggester.learn(suggestion, previous)
+            // Memilih kata sendiri berarti memang disengaja: langsung anggap dikenal.
+            if (literal) suggester.learn(suggestion, previous)
+        }
+        autoSpaced = true
+        lastSpaceAt = 0L
+    }
+
+    // =====================================================================
+    // Mengetik (KeyboardView.Listener)
+    // =====================================================================
+
+    override fun onText(text: String) {
+        if (panel == Panel.CHAT) {
+            chatQuery.append(text)
+            updateChat()
+            afterCharacter(text)
+            updateShiftFromEditor()
+            return
+        }
+        val ic = currentInputConnection ?: return
+        clearTransient()
+        if (text == " ") {
+            handleSpace(ic)
         } else {
-            currentInputConnection?.deleteSurroundingText(1, 0)
+            val punctuation = text.length == 1 && text[0] in ".,!?:;"
+            if (autoSpaced && punctuation && ic.getTextBeforeCursor(1, 0)?.toString() == " ") {
+                // "kata ," -> "kata, "
+                ic.beginBatchEdit()
+                ic.deleteSurroundingText(1, 0)
+                ic.commitText("$text ", 1)
+                ic.endBatchEdit()
+            } else {
+                if (text.length == 1 && !TextOps.isWordChar(text[0]) && !text[0].isDigit()) learnCurrentWord(ic)
+                ic.commitText(text, 1)
+            }
+            lastSpaceAt = 0L
+        }
+        autoSpaced = false
+        afterCharacter(text)
+    }
+
+    private fun afterCharacter(text: String) {
+        if (shift == ShiftState.ONCE) setShiftState(ShiftState.OFF)
+        if (mode == Mode.SYMBOLS && text == " ") {
+            mode = Mode.LETTERS
+            applyKeys()
+        }
+    }
+
+    /** Pesan singkat dan tombol urungkan hilang begitu pengguna lanjut mengetik. */
+    private fun clearTransient() {
+        val notice = status?.let { !it.busy && it.button == null } == true
+        if (undo == null && !notice) return
+        undo = null
+        if (notice) status = null
+        refreshStrip()
+    }
+
+    private fun handleSpace(ic: InputConnection) {
+        val before = ic.getTextBeforeCursor(CONTEXT_CHARS, 0) ?: ""
+        learnCurrentWord(ic)
+        val now = SystemClock.uptimeMillis()
+        val period = prefs.doubleSpacePeriod && fieldKind == FieldKind.TEXT && !isPassword &&
+            now - lastSpaceAt < DOUBLE_TAP_SPACE_MS && TextOps.shouldDoubleSpacePeriod(before)
+        if (period) {
+            ic.beginBatchEdit()
+            ic.deleteSurroundingText(1, 0)
+            ic.commitText(". ", 1)
+            ic.endBatchEdit()
+            lastSpaceAt = 0L
+        } else {
+            ic.commitText(" ", 1)
+            lastSpaceAt = now
+        }
+    }
+
+    private fun learnCurrentWord(ic: InputConnection) {
+        if (!allowLearning) return
+        val before = ic.getTextBeforeCursor(CONTEXT_CHARS, 0) ?: return
+        val word = TextOps.currentWord(before)
+        if (word.isNotEmpty()) suggester.learn(word, TextOps.previousWord(before))
+    }
+
+    override fun onBackspace(wholeWord: Boolean) {
+        if (panel == Panel.CHAT) {
+            deleteFromQuery(wholeWord)
+            return
+        }
+        val ic = currentInputConnection ?: return
+        clearTransient()
+        autoSpaced = false
+        lastSpaceAt = 0L
+        // Terminal dan sejenisnya hanya mengerti tombol DEL.
+        if (currentInputEditorInfo?.inputType == InputType.TYPE_NULL) {
+            sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL)
+            return
+        }
+        if (!ic.getSelectedText(0).isNullOrEmpty()) {
+            ic.commitText("", 1)
+            return
+        }
+        val before = ic.getTextBeforeCursor(CONTEXT_CHARS, 0)
+        if (before.isNullOrEmpty()) {
+            sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL)
+            return
+        }
+        val count = if (wholeWord) TextOps.lastWordDeleteLength(before) else TextOps.lastGraphemeLength(before)
+        ic.deleteSurroundingText(count, 0)
+    }
+
+    override fun onFunction(type: KeyType) {
+        when (type) {
+            KeyType.ENTER -> handleEnter()
+            KeyType.SYMBOLS -> {
+                mode = Mode.SYMBOLS
+                symbolPage = 0
+                applyKeys()
+            }
+            KeyType.LETTERS -> {
+                mode = Mode.LETTERS
+                applyKeys()
+                updateShiftFromEditor()
+            }
+            KeyType.SYMBOL_PAGE -> {
+                symbolPage = (symbolPage + 1) % Layouts.SYMBOL_PAGES
+                applyKeys()
+            }
+            KeyType.EMOJI -> {
+                emojiReturnsToChat = panel == Panel.CHAT
+                emojiCategory = -1
+                switchPanel(Panel.EMOJI)
+            }
+            else -> Unit
         }
     }
 
     private fun handleEnter() {
-        if (currentPanel == Panel.AI) {
-            onAskAiPressed()
-        } else {
-            currentInputConnection?.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER))
-            currentInputConnection?.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER))
-        }
-    }
-
-    // ---------- AI ACTIONS ----------
-
-    private fun onRapikanPressed() {
-        val ic = currentInputConnection ?: return
-        val before = ic.getTextBeforeCursor(500, 0)?.toString() ?: ""
-        if (before.isBlank()) {
-            Toast.makeText(this, "Belum ada teks buat dirapikan", Toast.LENGTH_SHORT).show()
+        if (panel == Panel.CHAT) {
+            askChat()
             return
         }
-        statusView.text = "⏳ Merapikan..."
-        thread {
-            val prompt = "Rapikan ejaan & tata bahasa kalimat berikut tanpa mengubah makna aslinya. " +
-                "Balas HANYA dengan teks hasilnya, tanpa tanda kutip, tanpa penjelasan apapun:\n\n$before"
-            val result = callKiosapiRaw(prompt)
-            Handler(mainLooper).post {
-                if (result != null) {
-                    ic.deleteSurroundingText(before.length, 0)
-                    ic.commitText(result, 1)
-                    statusView.text = "✓ Sudah dirapikan"
-                } else {
-                    statusView.text = "⚠️ Gagal konek AI"
+        clearTransient()
+        currentInputConnection?.let { learnCurrentWord(it) }
+        autoSpaced = false
+        // Menjalankan aksi kolom (kirim/cari/dst.) kalau ada, kalau tidak baris baru.
+        sendKeyChar('\n')
+    }
+
+    override fun onShift() {
+        val now = SystemClock.uptimeMillis()
+        val next = when {
+            shift == ShiftState.LOCKED -> ShiftState.OFF
+            now - lastShiftTap < DOUBLE_TAP_SHIFT_MS -> ShiftState.LOCKED
+            shift == ShiftState.OFF -> ShiftState.ONCE
+            else -> ShiftState.OFF
+        }
+        lastShiftTap = now
+        setShiftState(next)
+    }
+
+    private fun setShiftState(state: ShiftState) {
+        shift = state
+        keyboard?.setShift(state)
+    }
+
+    private fun updateShiftFromEditor() {
+        if (shift == ShiftState.LOCKED || mode != Mode.LETTERS) return
+        val capitalize = prefs.autoCap && if (panel == Panel.CHAT) {
+            chatQuery.isEmpty()
+        } else {
+            val type = currentInputEditorInfo?.inputType ?: InputType.TYPE_NULL
+            type != InputType.TYPE_NULL && (currentInputConnection?.getCursorCapsMode(type) ?: 0) != 0
+        }
+        setShiftState(if (capitalize) ShiftState.ONCE else ShiftState.OFF)
+    }
+
+    override fun onCursorMove(steps: Int) {
+        if (panel == Panel.CHAT) return
+        val ic = currentInputConnection ?: return
+        repeat(kotlin.math.abs(steps)) {
+            // Jangan kirim panah di ujung teks supaya fokus tidak loncat ke kolom lain.
+            val room = if (steps < 0) ic.getTextBeforeCursor(1, 0) else ic.getTextAfterCursor(1, 0)
+            if (room.isNullOrEmpty()) return
+            sendDownUpKeyEvents(if (steps < 0) KeyEvent.KEYCODE_DPAD_LEFT else KeyEvent.KEYCODE_DPAD_RIGHT)
+        }
+    }
+
+    override fun onSpaceLongPress() = showKeyboardPicker()
+
+    override fun onFeedback(type: KeyType) {
+        if (prefs.haptic) root?.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+        if (prefs.sound) {
+            val effect = when (type) {
+                KeyType.BACKSPACE -> AudioManager.FX_KEYPRESS_DELETE
+                KeyType.SPACE -> AudioManager.FX_KEYPRESS_SPACEBAR
+                KeyType.ENTER -> AudioManager.FX_KEYPRESS_RETURN
+                else -> AudioManager.FX_KEYPRESS_STANDARD
+            }
+            (getSystemService(Context.AUDIO_SERVICE) as AudioManager).playSoundEffect(effect, -1f)
+        }
+    }
+
+    // =====================================================================
+    // Emoji & klip
+    // =====================================================================
+
+    private fun renderEmoji() {
+        val recent = EmojiCategory("🕘", "Terakhir", prefs.recentEmojis)
+        val categories = listOf(recent) + EmojiData.categories
+        if (emojiCategory < 0) emojiCategory = if (recent.emojis.isEmpty()) 1 else 0
+        body.addView(
+            panels.emoji(
+                height = panelHeight,
+                categories = categories,
+                selected = emojiCategory,
+                onCategory = { emojiCategory = it; renderBody() },
+                onPick = { pickEmoji(it) },
+                onSpace = { if (emojiReturnsToChat) appendToQuery(" ") else currentInputConnection?.commitText(" ", 1) },
+                onBackspace = { if (emojiReturnsToChat) deleteFromQuery(false) else onBackspace(false) },
+                onClose = {
+                    val back = if (emojiReturnsToChat) Panel.CHAT else Panel.KEYBOARD
+                    emojiReturnsToChat = false
+                    switchPanel(back)
                 }
+            )
+        )
+    }
+
+    private fun pickEmoji(emoji: String) {
+        if (emojiReturnsToChat) appendToQuery(emoji) else currentInputConnection?.commitText(emoji, 1)
+        if (!isPassword && !isIncognito) {
+            prefs.recentEmojis = (listOf(emoji) + prefs.recentEmojis.filter { it != emoji }).take(32)
+        }
+    }
+
+    /** null kalau clipboard kosong, tidak bisa dibaca, atau ditandai sensitif. */
+    private fun readClipboard(): String? = try {
+        val clip = clipboard.primaryClip
+        val sensitive = clip?.description?.extras?.getBoolean("android.content.extra.IS_SENSITIVE") == true
+        if (clip == null || clip.itemCount == 0 || sensitive) null
+        else clip.getItemAt(0).coerceToText(this)?.toString()?.takeIf { it.isNotBlank() }
+    } catch (e: Exception) {
+        null
+    }
+
+    private fun onClipCopied() {
+        if (isPassword || isIncognito) return
+        val text = readClipboard()
+        recentClip = text
+        recentClipAt = SystemClock.elapsedRealtime()
+        if (text != null && prefs.clipboardHistory) clipStore.update { ClipHistory.add(it, text) }
+        if (root != null && isInputViewShown) {
+            if (panel == Panel.CLIPBOARD) renderBody() else refreshStrip()
+        }
+    }
+
+    // =====================================================================
+    // Fitur AI
+    // =====================================================================
+
+    private fun aiReady(): Boolean {
+        if (isPassword) {
+            showNotice("🔒 AI dimatikan di kolom password")
+            return false
+        }
+        if (prefs.apiKey.isBlank()) {
+            showNotice("API key belum diisi", "Isi") { openSettings() }
+            return false
+        }
+        return true
+    }
+
+    /** Kirim ke AI di thread lain. [onFail] dipanggil kalau gagal atau dibatalkan. */
+    private fun request(
+        label: String,
+        messages: List<ChatMessage>,
+        onFail: () -> Unit = {},
+        onOk: (String) -> Unit
+    ) {
+        val client = AiClient(prefs.baseUrl, prefs.apiKey, prefs.model)
+        stopVoice()
+        abortRequest()
+        val id = ++requestId
+        onRequestAbort = onFail
+        undo = null
+        status = Status("⏳ $label", "✕ Batal", busy = true) {
+            abortRequest()
+            status = null
+            refreshStrip()
+        }
+        refreshStrip()
+        executor.execute {
+            val result = client.chat(messages)
+            main.post {
+                if (id != requestId) return@post
+                onRequestAbort = null
+                status = null
+                when (result) {
+                    is AiResult.Ok -> onOk(result.text)
+                    is AiResult.Error -> {
+                        onFail()
+                        showNotice("⚠️ ${result.message}")
+                    }
+                }
+                refreshStrip()
             }
         }
     }
 
-    private fun onAiRewriteFromToolbar() = onRapikanPressed()
-
-    // ---------- HELP / ABOUT ----------
-
-    private fun showHelpDialog() {
-        Toast.makeText(this, "AI Keyboard v2 — Gboard style", Toast.LENGTH_SHORT).show()
+    private fun abortRequest() {
+        requestId++
+        val abort = onRequestAbort ?: return
+        onRequestAbort = null
+        abort()
     }
 
-    // ---------- KIOSAPI ----------
+    private fun runTransform(instruction: String, label: String) {
+        if (!aiReady()) return
+        if (panel != Panel.KEYBOARD) switchPanel(Panel.KEYBOARD)
+        val ic = currentInputConnection ?: return
 
-    private fun callKiosapiRaw(promptText: String): String? {
-        return try {
-            val url = URL("https://api.kiosapi.id/v1/chat/completions")
-            val conn = url.openConnection() as HttpURLConnection
-            conn.requestMethod = "POST"
-            conn.setRequestProperty("Content-Type", "application/json")
-            conn.setRequestProperty("Authorization", "Bearer ${BuildConfig.KIOSAPI_KEY}")
-            conn.doOutput = true
-            conn.connectTimeout = 15000
-            conn.readTimeout = 15000
+        val selected = ic.getSelectedText(0)?.toString().orEmpty()
+        val useSelection = selected.isNotBlank()
+        val source = if (useSelection) selected
+        else TextOps.takeTail(ic.getTextBeforeCursor(MAX_SOURCE + 1, 0)?.toString().orEmpty(), MAX_SOURCE)
 
-            val messages = JSONArray()
-            val msg = JSONObject()
-            msg.put("role", "user")
-            msg.put("content", promptText)
-            messages.put(msg)
+        if (source.isBlank()) {
+            showNotice("Tulis atau blok teksnya dulu")
+            return
+        }
+        if (source.length > MAX_SELECTION) {
+            showNotice("Teks yang diblok kepanjangan")
+            return
+        }
+        val field = fieldKey
+        request(label, AiPrompts.transform(instruction, source)) { output ->
+            val result = TextOps.preserveWhitespace(source, AiPrompts.cleanOutput(output, source))
+            applyTransform(source, result, useSelection, field)
+        }
+    }
 
-            val body = JSONObject()
-            body.put("model", "google/gemini-2.5-flash")
-            body.put("messages", messages)
+    private fun applyTransform(source: String, result: String, wasSelection: Boolean, field: String) {
+        val ic = currentInputConnection
+        // Jangan menimpa apa pun kalau pengguna sudah mengubah teks sambil menunggu.
+        val unchanged = ic != null && field == fieldKey && isInputViewShown &&
+            if (wasSelection) ic.getSelectedText(0)?.toString() == source
+            else ic.getTextBeforeCursor(source.length, 0)?.toString() == source
+        if (ic == null || !unchanged) {
+            showNotice("Teksnya sudah berubah. Sisipkan hasilnya di kursor?", "Sisipkan") {
+                currentInputConnection?.commitText(result, 1)
+            }
+            return
+        }
+        ic.beginBatchEdit()
+        if (!wasSelection) ic.deleteSurroundingText(source.length, 0)
+        ic.commitText(result, 1)
+        ic.endBatchEdit()
+        undo = Undo(source, result, field)
+    }
 
-            conn.outputStream.use { it.write(body.toString().toByteArray(StandardCharsets.UTF_8)) }
+    private fun undoReplace() {
+        val last = undo ?: return
+        undo = null
+        val ic = currentInputConnection ?: return
+        if (last.field == fieldKey &&
+            ic.getTextBeforeCursor(last.replacement.length, 0)?.toString() == last.replacement
+        ) {
+            ic.beginBatchEdit()
+            ic.deleteSurroundingText(last.replacement.length, 0)
+            ic.commitText(last.original, 1)
+            ic.endBatchEdit()
+            refreshStrip()
+        } else {
+            showNotice("Tidak bisa diurungkan, teksnya sudah berubah")
+        }
+    }
 
-            if (conn.responseCode == 200) {
-                val text = conn.inputStream.bufferedReader().readText()
-                JSONObject(text)
-                    .getJSONArray("choices")
-                    .getJSONObject(0)
-                    .getJSONObject("message")
-                    .getString("content")
-                    .trim()
+    private fun runReplies() {
+        if (!aiReady()) return
+        val message = readClipboard()
+        if (message == null) {
+            showNotice("Copy dulu pesan yang mau dibalas")
+            return
+        }
+        replySource = message.take(2000)
+        if (panel != Panel.KEYBOARD) switchPanel(Panel.KEYBOARD)
+        request("Menyusun balasan…", AiPrompts.replies(replySource)) { output ->
+            replies = AiPrompts.parseReplies(output)
+            if (replies.isEmpty()) showNotice("⚠️ AI tidak memberi balasan")
+            else if (isInputViewShown) switchPanel(Panel.REPLIES)
+        }
+    }
+
+    // ---------- Tanya AI ----------
+
+    private fun renderChat() {
+        val views = panels.chat(
+            logHeight = ui.dp(if (isLandscape) 56 else 92),
+            onNew = {
+                abortRequest()
+                status = null
+                chatHistory.clear()
+                chatQuery.clear()
+                updateChat()
+                updateShiftFromEditor()
+                refreshStrip()
+            },
+            onAddText = { addFieldTextToQuery() },
+            onCopy = {
+                lastReply()?.let {
+                    clipboard.setPrimaryClip(ClipData.newPlainText("Jawaban AI", it))
+                    showNotice("Jawaban disalin")
+                }
+            },
+            onInsert = { lastReply()?.let { currentInputConnection?.commitText(it, 1) } },
+            onAsk = { askChat() },
+            onClose = { switchPanel(Panel.KEYBOARD) }
+        )
+        chatViews = views
+        body.addView(views.root)
+        attachKeyboard(views.keyboardHolder, minOf(rowHeightDp, 44))
+        updateChat()
+    }
+
+    private fun lastReply(): String? = chatHistory.lastOrNull { it.role == "assistant" }?.content
+
+    private fun askChat() {
+        if (!aiReady()) return
+        val question = chatQuery.toString().trim()
+        if (question.isEmpty()) {
+            showNotice("Ketik pertanyaannya dulu")
+            return
+        }
+        // Pertanyaan baru menggantikan yang masih ditunggu.
+        abortRequest()
+        val message = ChatMessage("user", question)
+        chatHistory.add(message)
+        chatQuery.clear()
+        updateChat()
+        request(
+            "Mikir…",
+            AiPrompts.chat(chatHistory.toList()),
+            onFail = {
+                chatHistory.remove(message)
+                if (chatQuery.isEmpty()) chatQuery.append(question)
+                updateChat()
+            }
+        ) { answer ->
+            chatHistory.add(ChatMessage("assistant", answer))
+            while (chatHistory.size > 20) chatHistory.removeAt(0)
+            updateChat()
+        }
+    }
+
+    private fun addFieldTextToQuery() {
+        if (isPassword) {
+            showNotice("🔒 Teks password tidak diambil")
+            return
+        }
+        val ic = currentInputConnection ?: return
+        val text = ic.getSelectedText(0)?.toString()?.takeIf { it.isNotBlank() }
+            ?: ic.getTextBeforeCursor(1000, 0)?.toString()?.takeIf { it.isNotBlank() }
+        if (text == null) showNotice("Tidak ada teks di kolom") else appendToQuery(text)
+    }
+
+    private fun appendToQuery(text: String) {
+        chatQuery.append(text)
+        updateChat()
+        updateShiftFromEditor()
+    }
+
+    private fun deleteFromQuery(wholeWord: Boolean) {
+        if (chatQuery.isEmpty()) return
+        val count = if (wholeWord) TextOps.lastWordDeleteLength(chatQuery)
+        else TextOps.lastGraphemeLength(chatQuery)
+        chatQuery.setLength(chatQuery.length - count)
+        updateChat()
+        updateShiftFromEditor()
+    }
+
+    private fun updateChat() {
+        val views = chatViews ?: return
+        val log = SpannableStringBuilder()
+        chatHistory.forEach { message ->
+            if (log.isNotEmpty()) log.append("\n\n")
+            val start = log.length
+            if (message.role == "user") {
+                log.append(message.content)
+                log.setSpan(ForegroundColorSpan(ui.theme.textDim), start, log.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                log.setSpan(StyleSpan(Typeface.ITALIC), start, log.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
             } else {
-                null
+                log.append(message.content)
             }
-        } catch (e: Exception) {
-            null
         }
+        views.log.text = if (log.isEmpty()) "Tanya apa saja. Obrolan berlanjut sampai kamu tekan Baru." else log
+        views.logScroll.post { views.logScroll.fullScroll(View.FOCUS_DOWN) }
+        views.query.text = if (chatQuery.isEmpty()) "Ketik pertanyaan…" else "$chatQuery|"
+        views.query.setTextColor(if (chatQuery.isEmpty()) ui.theme.textDim else ui.theme.text)
     }
 
-    // ---------- UTILS ----------
+    // =====================================================================
+    // Suara, pengaturan, lain-lain
+    // =====================================================================
 
-    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+    private fun toggleVoice() {
+        if (voice.isListening) {
+            voice.finish()
+            return
+        }
+        if (isPassword) {
+            showNotice("🔒 Suara dimatikan di kolom password")
+            return
+        }
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            openSettings(askMicrophone = true)
+            return
+        }
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+            showNotice("HP ini tidak punya layanan pengenal suara")
+            return
+        }
+        if (panel != Panel.KEYBOARD) switchPanel(Panel.KEYBOARD)
+        abortRequest()
+        val field = fieldKey
+        fun listening(partial: String) {
+            status = Status("🎙 $partial", "Selesai", busy = true) {
+                voice.finish()
+                // Sebagian HP tidak mengirim hasil; beri jalan keluar.
+                status = Status("🎙 Memproses…", "✕ Batal", busy = true) {
+                    stopVoice()
+                    refreshStrip()
+                }
+                refreshStrip()
+            }
+            refreshStrip()
+        }
+        voice.start(prefs.voiceLanguage, object : VoiceInput.Callback {
+            override fun onPartial(text: String) = listening(text)
 
-    private fun makeDrawable(color: Int, cornerDp: Float): GradientDrawable {
-        val d = GradientDrawable()
-        d.setColor(color)
-        d.cornerRadius = cornerDp * resources.displayMetrics.density
-        return d
+            override fun onResult(text: String) {
+                status = null
+                val ic = currentInputConnection
+                if (ic != null && field == fieldKey) {
+                    val previous = ic.getTextBeforeCursor(1, 0)
+                    val space = if (!previous.isNullOrEmpty() && !previous.last().isWhitespace()) " " else ""
+                    ic.commitText(space + text, 1)
+                }
+                renderToolbar()
+                refreshStrip()
+            }
+
+            override fun onError(message: String) {
+                renderToolbar()
+                showNotice("⚠️ $message")
+            }
+        })
+        listening("Dengerin…")
+        renderToolbar()
+    }
+
+    private fun stopVoice() {
+        if (!voice.isListening) return
+        voice.cancel()
+        status = null
+        renderToolbar()
+    }
+
+    private fun openSettings(askMicrophone: Boolean = false) {
+        requestHideSelf(0)
+        startActivity(
+            Intent(this, SettingsActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                .putExtra(SettingsActivity.EXTRA_ASK_MICROPHONE, askMicrophone)
+        )
+    }
+
+    private fun showKeyboardPicker() {
+        (getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager).showInputMethodPicker()
+    }
+
+    private fun saveLearned() {
+        if (!suggester.dirty) return
+        // Kalau kamus baru saja dihapus dari Pengaturan, jangan tulis ulang data lama.
+        if (prefs.learnedClearedAt != learnedClearedSeen) return
+        learnedStore.write(suggester.export())
+        suggester.markSaved()
+    }
+
+    private companion object {
+        const val CONTEXT_CHARS = 64
+        const val MAX_SOURCE = 2000
+        const val MAX_SELECTION = 4000
+        const val DOUBLE_TAP_SPACE_MS = 600L
+        const val DOUBLE_TAP_SHIFT_MS = 300L
+        const val PASTE_OFFER_MS = 120_000L
+        const val NOTICE_MS = 4_000L
     }
 }

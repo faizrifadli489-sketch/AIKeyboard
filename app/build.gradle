@@ -11,15 +11,21 @@ android {
         applicationId "com.fallz.aikeyboard"
         minSdk 24
         targetSdk 34
-        versionCode 1
-        versionName "1.0"
-
-        // Diisi lewat -PKIOSAPI_KEY=xxxx saat build, atau GitHub Secret
-        buildConfigField "String", "KIOSAPI_KEY", "\"${project.findProperty('KIOSAPI_KEY') ?: ''}\""
+        versionCode 2
+        versionName "2.0"
     }
 
-    buildFeatures {
-        buildConfig true
+    // Opsional: keystore tetap supaya update APK bisa ditimpa tanpa uninstall (lihat README).
+    signingConfigs {
+        debug {
+            def keystore = System.getenv('DEBUG_KEYSTORE_FILE')
+            if (keystore) {
+                storeFile file(keystore)
+                storePassword 'android'
+                keyAlias 'androiddebugkey'
+                keyPassword 'android'
+            }
+        }
     }
 
     buildTypes {
@@ -37,5 +43,5 @@ android {
 }
 
 dependencies {
-    implementation 'androidx.core:core-ktx:1.13.1'
+    testImplementation 'junit:junit:4.13.2'
 }

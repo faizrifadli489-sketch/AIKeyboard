@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- badan keyboard -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M34,48h40a5,5 0,0 1,5 5v20a5,5 0,0 1,-5 5h-40a5,5 0,0 1,-5 -5v-20a5,5 0,0 1,5 -5z" />
+    <path
+        android:fillColor="#3B5BFE"
+        android:pathData="M35,54h6v6h-6z M45,54h6v6h-6z M55,54h6v6h-6z M65,54h6v6h-6z M39,66h30v6h-30z" />
+    <!-- kilau AI -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M66,26l3,8l8,3l-8,3l-3,8l-3,-8l-8,-3l8,-3z" />
+</vector>
